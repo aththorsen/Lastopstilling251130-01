@@ -1,0 +1,215 @@
+﻿Option Explicit
+
+Private Sub Worksheet_BeforeDoubleClick(ByVal Target As Range, Cancel As Boolean)
+    On Error GoTo EH
+
+    Dim lo As ListObject
+    On Error Resume Next
+    Set lo = Me.ListObjects(TABLE_LASTBIBLIOTEK)               ' [Konstant] tabelnavn
+    On Error GoTo EH
+    If lo Is Nothing Then Exit Sub
+    If Intersect(Target, lo.DataBodyRange) Is Nothing Then Exit Sub
+
+    ' Find kolonneindeks via konstanter (ikke hårdkodede strenge)
+    Dim colKontrol&, colSlet&, colRediger&, colHistorik&
+    colKontrol = GetColIndex(lo, COL_KONTROL)                   ' [Konstant] "Kontrol"
+    colSlet = GetColIndex(lo, COL_SLET)                         ' [Konstant] "Slet"
+    colRediger = GetColIndex(lo, COL_REDIGER)                   ' [Konstant] "Rediger"
+    colHistorik = GetColIndex(lo, COL_HISTORIK)                 ' [Konstant] "Historik"
+
+    ' --- Kontrol (flueben) ---
+    If Target.Column = lo.Range.Columns(colKontrol).Column Then
+        ToggleControl Target
+        Cancel = True
+        Exit Sub
+    End If
+
+    ' --- Slet (×) ---
+    If Target.Column = lo.Range.Columns(colSlet).Column Then
+        Dim lrS As ListRow: Set lrS = RowFromTarget(lo, Target)
+        If lrS Is Nothing Then Exit Sub
+
+        Dim keyS As String: keyS = NzCell(lrS, COL_KONSTRUKTIONSDEL)   ' [Konstant]
+        If Len(keyS) = 0 Then keyS = "(uden navn)"
+
+        Dim stS As String: stS = NzCell(lrS, COL_STATUS)               ' [Konstant]
+        If StrComp(stS, STATUS_DELETE_REQUESTED, vbTextCompare) = 0 Then
+            MsgBox "Rækken '" & keyS & "' er allerede anmodet slettet." & vbNewLine & vbNewLine & _
+                   "Sletningen kan fortrydes ved anvendelse af rediger-knappen.", _
+                   vbInformation
+            Cancel = True
+            Exit Sub
+        End If
+
+        ' 1) Advarsel -> 2) Kommentar -> SoftDeleteRow
+        Dim delProceed As Boolean, delComment As String
+        If ConfirmAndGetDeleteComment(delProceed, delComment) Then
+            If delProceed Then
+                SoftDeleteRow keyS, delComment
+            End If
+        End If
+
+        Cancel = True
+        Exit Sub
+    End If
+
+    ' --- Rediger (?) ---
+    If Target.Column = lo.Range.Columns(colRediger).Column Then
+        Dim lrE As ListRow: Set lrE = RowFromTarget(lo, Target)
+        If lrE Is Nothing Then Exit Sub
+
+        Dim keyE As String: keyE = NzCell(lrE, COL_KONSTRUKTIONSDEL)   ' [Konstant]
+        If Len(keyE) = 0 Then
+            MsgBox "Kan ikke redigere en række uden 'Konstruktionsdel'.", vbExclamation
+            Cancel = True
+            Exit Sub
+        End If
+
+        Dim stE As String: stE = NzCell(lrE, COL_STATUS)               ' [Konstant]
+
+        If StrComp(stE, STATUS_DELETE_REQUESTED, vbTextCompare) = 0 Then
+            Dim w As frmDeleteWarn
+            Set w = New frmDeleteWarn
+            w.Configure _
+                "Denne række anmodes slettet." & vbCrLf & vbCrLf & _
+                "Vil du afvise sletningen af denne række?", _
+                "Afvis sletning (fortryd)", _
+                "Nej, behold anmodning", _
+                "Ja, fortryd sletning"
+            w.Show
+            If w.proceed Then
+                UndoSoftDeleteRow keyE, "Fortryd sletning via rediger-knap"
+            End If
+        Else
+            ' NORMAL REDIGERING
+            Dim f As frmKonstrDelEdit
+            Set f = New frmKonstrDelEdit
+            f.InitForKey keyE
+            f.Show
+        End If
+
+        Cancel = True
+        Exit Sub
+    End If
+
+    ' --- Historik (?) ---
+    If Target.Column = lo.Range.Columns(colHistorik).Column Then
+        Dim lrH As ListRow: Set lrH = RowFromTarget(lo, Target)
+        If lrH Is Nothing Then Exit Sub
+
+        Dim keyH As String: keyH = NzCell(lrH, COL_KONSTRUKTIONSDEL)   ' [Konstant]
+        If Len(keyH) = 0 Then
+            MsgBox "Rækken mangler 'Konstruktionsdel' og kan ikke vises i historik.", vbExclamation
+        Else
+            ShowRowHistoryForKey keyH
+        End If
+
+        Cancel = True
+        Exit Sub
+    End If
+
+    Exit Sub
+EH:
+    ' fail-soft
+End Sub
+
+Private Sub Worksheet_Change(ByVal Target As Range)
+    On Error GoTo EH
+
+    Dim lo As ListObject
+    Set lo = Nothing
+    On Error Resume Next
+    Set lo = Me.ListObjects(TABLE_LASTBIBLIOTEK)                ' [Konstant] tabelnavn
+    On Error GoTo EH
+    If lo Is Nothing Then Exit Sub
+    If lo.DataBodyRange Is Nothing Then Exit Sub
+
+    ' Reager kun, hvis ændringen rammer datalegemet
+    If Intersect(Target, lo.DataBodyRange) Is Nothing Then Exit Sub
+
+    ' ---------- 1) Nulstil kontrol/status/stempel ved ændring i datafelter ----------
+    Dim watched As Variant
+    watched = Array(COL_LASTTYPE, COL_VAEGT_GINF, COL_VAEGT_GSUP, COL_KILDE, COL_TAGS)     ' [Konstanter] kolonner der nulstiller kontrol
+
+    Dim lc As ListColumn, rngCol As Range, hit As Boolean
+    Dim i As Long
+    For i = LBound(watched) To UBound(watched)
+        Set lc = GetListColumnByHeader(lo, CStr(watched(i)))
+        If Not lc Is Nothing Then
+            If Not lc.DataBodyRange Is Nothing Then
+                Set rngCol = lc.DataBodyRange
+                If Not Intersect(Target, rngCol) Is Nothing Then
+                    hit = True
+                    Exit For
+                End If
+            End If
+        End If
+    Next i
+
+    If hit Then
+        Application.EnableEvents = False
+        Dim lr As ListRow
+        ' Brug første celle i Target for at være robust over for multi-area/indsæt
+        Set lr = RowFromTarget(lo, Target.Cells(1))
+        If Not lr Is Nothing Then
+            lr.Range.Cells(1, GetColIndex(lo, COL_KONTROL)).Value = SymbolUnchecked()     ' [Konstant helper]
+            lr.Range.Cells(1, GetColIndex(lo, COL_KONTROLLERET)).Value = ""
+            lr.Range.Cells(1, GetColIndex(lo, COL_STATUS)).Value = STATUS_MISSING         ' [Konstant]
+            lr.Range.Cells(1, GetColIndex(lo, COL_SENEST_AENDRET)).Value = FormatStamp(Now)
+        End If
+        Application.EnableEvents = True
+    End If
+
+    ' ---------- 2) Hvis "Lasttype" er ændret ? opdatér formater ----------
+    Set lc = GetListColumnByHeader(lo, COL_LASTTYPE)           ' [Konstant]
+    If Not lc Is Nothing Then
+        If Not lc.DataBodyRange Is Nothing Then
+            If Not Intersect(Target, lc.DataBodyRange) Is Nothing Then
+                Application.EnableEvents = False
+                modUIStyle.ApplyNumberFormatsByLasttype lo, COL_LASTTYPE, COL_VAEGT_GINF, COL_VAEGT_GSUP
+                Application.EnableEvents = True
+            End If
+        End If
+    End If
+
+SafeExit:
+    ' Fail-safe reaktivering (hvis vi allerede har sat False ovenfor)
+    On Error Resume Next
+    Application.EnableEvents = True
+    On Error GoTo 0
+    Exit Sub
+
+EH:
+    ' Fail-soft: spring til SafeExit uanset fejltype
+    Resume SafeExit
+End Sub
+
+Private Function ConfirmAndGetDeleteComment(ByRef proceedOut As Boolean, ByRef commentOut As String) As Boolean
+    proceedOut = False: commentOut = ""
+
+    Dim w As frmDeleteWarn
+    Set w = New frmDeleteWarn
+    w.Configure _
+        "Du er ved at slette rækken." & vbCrLf & vbCrLf & _
+        "Ønsker du at fortsætte?", _
+        "Bekræft sletning", _
+        "Nej, Afbryd", _
+        "Ja, fortsæt sletning"
+    w.Show
+    If Not w.proceed Then
+        ConfirmAndGetDeleteComment = True
+        Exit Function
+    End If
+
+    Dim c As frmDeleteConfirm
+    Set c = New frmDeleteConfirm
+    c.Show
+    If Not c.proceed Then
+        ConfirmAndGetDeleteComment = True
+        Exit Function
+    End If
+
+    commentOut = c.comment
+    proceedOut = True
+    ConfirmAndGetDeleteComment = True
+End Function
